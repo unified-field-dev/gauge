@@ -104,7 +104,19 @@ pub async fn append_history_row(
     actor: Option<RecordId>,
     valence: &valence::Valence,
 ) -> anyhow::Result<()> {
+    append_history_row_with_note(source, parts, actor, None, valence).await
+}
+
+/// [`append_history_row`] with the note the actor left for the activity log.
+pub async fn append_history_row_with_note(
+    source: RecordId,
+    parts: HistoryWriteParts,
+    actor: Option<RecordId>,
+    note: Option<String>,
+    valence: &valence::Valence,
+) -> anyhow::Result<()> {
     let row = PermissionHistory::new(
+        note,
         source.clone(),
         parts.field_name.clone(),
         parts.old_value.clone(),
@@ -262,6 +274,90 @@ impl PermissionHistoryWriter {
         let actor = actor_record(mutation.valence().actor());
         let id = resolve_group_id(mutation, explicit_id)?;
         let source = group_source_id(&id);
+        let valence = mutation.valence();
+
+        match *mutation.kind() {
+            MutationKind::Create => {
+                let after = mutation
+                    .after()
+                    .ok_or_else(|| anyhow::anyhow!("create mutation missing after snapshot"))?;
+                append_parts(source, history_created(after.name()), actor, valence).await?;
+            }
+            MutationKind::Update => {
+                let fields = mutation.fields();
+                if fields.name.has_changed() {
+                    append_parts(
+                        source.clone(),
+                        history_field_changed(
+                            "name",
+                            fields.name.before().map_or("", String::as_str),
+                            fields.name.after().map_or("", String::as_str),
+                        ),
+                        actor.clone(),
+                        valence,
+                    )
+                    .await?;
+                }
+                if fields.description.has_changed() {
+                    append_parts(
+                        source.clone(),
+                        history_field_changed(
+                            "description",
+                            &display_opt(fields.description.before()),
+                            &display_opt(fields.description.after()),
+                        ),
+                        actor.clone(),
+                        valence,
+                    )
+                    .await?;
+                }
+                // Management fields: who manages the group, its id there, and its status.
+                for (field, change) in [
+                    ("managed_by", &fields.managed_by),
+                    ("external_ref", &fields.external_ref),
+                    ("managed_status", &fields.managed_status),
+                ] {
+                    if change.has_changed() {
+                        append_parts(
+                            source.clone(),
+                            history_field_changed(
+                                field,
+                                &display_opt(change.before()),
+                                &display_opt(change.after()),
+                            ),
+                            actor.clone(),
+                            valence,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            MutationKind::Delete => {
+                if matches!(mutation.valence().actor(), Actor::System { .. }) {
+                    return Ok(());
+                }
+                let before = mutation.before();
+                append_parts(
+                    source,
+                    history_deleted(before.map_or("", |t| t.name().as_str())),
+                    actor,
+                    valence,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write history for a permission-domain mutation.
+    pub async fn on_domain_mutation(
+        &self,
+        mutation: &Mutation<'_, PermissionDomain>,
+        explicit_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let actor = actor_record(mutation.valence().actor());
+        let id = resolve_domain_id(mutation, explicit_id)?;
+        let source = domain_source_id(&id);
         let valence = mutation.valence();
 
         match *mutation.kind() {
